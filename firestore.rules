@@ -1,0 +1,82 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (request.auth.token.email == 'engavijitpaul@gmail.com' && request.auth.token.email_verified == true)
+      );
+    }
+
+    function isValidContactMessage(data) {
+      return data.keys().hasAll(['name', 'email', 'topic', 'message', 'sentAt', 'createdAt'])
+        && data.keys().hasOnly(['name', 'email', 'topic', 'message', 'sentAt', 'createdAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 120
+        && data.topic is string && data.topic.size() >= 1 && data.topic.size() <= 80
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 2000
+        && data.sentAt is string && data.sentAt.size() <= 40
+        && data.createdAt == request.time;
+    }
+
+    function isValidSiteContent(data) {
+      return data.keys().hasAll(['brand', 'hero', 'projects', 'posts', 'testimonials', 'about', 'contact', 'updatedAt'])
+        && data.keys().hasOnly([
+          'brand',
+          'hero',
+          'portfolioHeading',
+          'portfolioSubheading',
+          'projects',
+          'blogHeading',
+          'blogSubheading',
+          'posts',
+          'testimonialsHeading',
+          'testimonialsSubheading',
+          'testimonials',
+          'about',
+          'contact',
+          'updatedAt'
+        ])
+        && data.brand is map
+        && data.hero is map
+        && data.projects is list && data.projects.size() <= 30
+        && data.posts is list && data.posts.size() <= 40
+        && data.testimonials is list && data.testimonials.size() <= 24
+        && data.about is map
+        && data.contact is map
+        && data.updatedAt == request.time;
+    }
+
+    match /siteContent/{docId} {
+      allow get: if isValidId(docId);
+      allow create, update: if isValidId(docId) && isAdmin() && isValidSiteContent(incoming());
+      allow delete: if isValidId(docId) && isAdmin();
+    }
+
+    match /contactMessages/{messageId} {
+      allow create: if isValidId(messageId) && isValidContactMessage(incoming());
+      allow get, list, delete: if isAdmin();
+    }
+
+    match /admins/{uid} {
+      allow get: if isSignedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+  }
+}

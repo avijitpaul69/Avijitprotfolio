@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Copy, Send, X } from 'lucide-react';
 import type { ContactMessage } from '../types/cms';
+import { submitContactMessageToFirestore } from '../services/firebaseCms';
 
 interface ContactModalProps {
   isOpen: boolean;
@@ -78,26 +79,46 @@ export const ContactModal: React.FC<ContactModalProps> = ({
     setSubmitting(true);
 
     try {
-      const response = await fetch('/api/contact', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      let savedEntry: ContactMessage | null = null;
+      try {
+        savedEntry = await submitContactMessageToFirestore({
           name: trimmedName,
           email: trimmedEmail,
           topic,
           message: trimmedMessage,
-        }),
-      });
-      const data = await response.json();
-      if (!response.ok) {
-        setError(data?.error || 'Could not send message. Please try again.');
+        });
+      } catch {
+        // Fallback to local backend route if Firestore rules are not configured yet
+      }
+
+      try {
+        const response = await fetch('/api/contact', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: trimmedName,
+            email: trimmedEmail,
+            topic,
+            message: trimmedMessage,
+          }),
+        });
+        if (response.ok) {
+          const data = await response.json();
+          if (!savedEntry && data?.entry) {
+            savedEntry = data.entry as ContactMessage;
+          }
+        }
+      } catch {
+        // Static deployment may not have Express /api/contact
+      }
+
+      if (!savedEntry) {
+        setError('Could not deliver message right now. Please check Firebase rules or copy the studio email.');
         return;
       }
 
-      onMessageSaved(data.entry);
+      onMessageSaved(savedEntry);
       setSubmitted(true);
-    } catch {
-      setError('Network error while sending message. Please try again.');
     } finally {
       setSubmitting(false);
     }
@@ -170,7 +191,7 @@ export const ContactModal: React.FC<ContactModalProps> = ({
               Note received
             </h3>
             <p className="mt-2 text-sm text-[#4A4A4A] leading-relaxed">
-              Thanks for reaching out, {name}. Your note is stored in the studio inbox.
+              Thanks for reaching out, {name}. Your note has been saved to the studio inbox.
             </p>
             <div className="mt-6 flex items-center justify-center gap-3">
               <button

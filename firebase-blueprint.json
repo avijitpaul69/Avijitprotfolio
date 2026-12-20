@@ -1,0 +1,106 @@
+{
+  "entities": {
+    "SiteContent": {
+      "title": "SiteContent",
+      "description": "Complete portfolio website configuration including brand, hero, portfolio projects, blog posts, testimonials, about, and contact settings.",
+      "type": "object",
+      "properties": {
+        "brand": {
+          "type": "object",
+          "description": "Brand and logo configuration"
+        },
+        "hero": {
+          "type": "object",
+          "description": "Hero headline, copy, CTAs, and studio metrics"
+        },
+        "portfolioHeading": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "portfolioSubheading": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "projects": {
+          "type": "array",
+          "description": "Portfolio case studies"
+        },
+        "blogHeading": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "blogSubheading": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "posts": {
+          "type": "array",
+          "description": "Blog essays"
+        },
+        "testimonialsHeading": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "testimonialsSubheading": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "testimonials": {
+          "type": "array",
+          "description": "Client testimonials"
+        },
+        "about": {
+          "type": "object",
+          "description": "About biography, capabilities, and experience"
+        },
+        "contact": {
+          "type": "object",
+          "description": "Contact card copy and availability"
+        }
+      },
+      "required": ["brand", "hero", "projects", "posts", "testimonials", "about", "contact"]
+    },
+    "ContactMessage": {
+      "title": "ContactMessage",
+      "description": "Visitor contact message submitted through the Say hey form.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120
+        },
+        "topic": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "sentAt": {
+          "type": "string",
+          "maxLength": 40
+        }
+      },
+      "required": ["name", "email", "topic", "message", "sentAt"]
+    }
+  },
+  "firestore": {
+    "/siteContent/{docId}": {
+      "schema": { "$ref": "#/entities/SiteContent" },
+      "description": "Publicly readable portfolio content managed by verified admin."
+    },
+    "/contactMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/ContactMessage" },
+      "description": "Visitor contact submissions readable and deletable only by verified admin."
+    }
+  }
+}

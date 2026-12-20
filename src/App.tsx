@@ -1,5 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import { ArrowRight, ArrowUp, Globe, Mail } from 'lucide-react';
+import { auth } from './firebase';
+import { fetchSiteContentFromFirestore } from './services/firebaseCms';
 import { DEFAULT_SITE_CONTENT } from './data/defaultSiteContent';
 import type {
   BlogPost,
@@ -28,6 +31,8 @@ export default function App() {
   const [isAdminView, setIsAdminView] = useState<boolean>(() => isAdminPath());
   // Auth bearer token held strictly in memory (never in localStorage/sessionStorage)
   const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
 
   const [activeSection, setActiveSection] = useState<NavSection>('portfolio');
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
@@ -39,15 +44,36 @@ export default function App() {
   const [brokenProjectImages, setBrokenProjectImages] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+      setFirebaseAuthReady(true);
+    });
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
     let active = true;
-    fetch('/api/content')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: SiteContent | null) => {
-        if (active && data && data.brand && data.hero) {
-          setContent(data);
+    async function loadInitialContent() {
+      const firestoreContent = await fetchSiteContentFromFirestore();
+      if (active && firestoreContent) {
+        setContent(firestoreContent);
+        return;
+      }
+
+      try {
+        const res = await fetch('/api/content');
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const data = (await res.json()) as SiteContent;
+          if (active && data && data.brand && data.hero) {
+            setContent(data);
+          }
         }
-      })
-      .catch(() => {});
+      } catch {
+        // Fallback to DEFAULT_SITE_CONTENT
+      }
+    }
+    void loadInitialContent();
     return () => {
       active = false;
     };
@@ -176,6 +202,8 @@ export default function App() {
       <AdminPanel
         content={content}
         token={adminToken}
+        firebaseUser={firebaseUser}
+        firebaseAuthReady={firebaseAuthReady}
         onTokenChange={setAdminToken}
         onContentSaved={(updated) => {
           setContent(updated);

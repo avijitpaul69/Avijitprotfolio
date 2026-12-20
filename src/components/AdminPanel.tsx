@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   ArrowDown,
   ArrowLeft,
@@ -19,6 +20,14 @@ import {
   Upload,
   UserCheck,
 } from 'lucide-react';
+import { auth, firebaseProjectId, googleProvider } from '../firebase';
+import {
+  deleteContactMessageFromFirestore,
+  fetchContactMessagesFromFirestore,
+  saveSiteContentToFirestore,
+  uploadImageToFirebaseStorage,
+} from '../services/firebaseCms';
+import { DEFAULT_SITE_CONTENT } from '../data/defaultSiteContent';
 import type {
   BlogPost,
   CapabilityItem,
@@ -52,6 +61,8 @@ interface AuthStatus {
 interface AdminPanelProps {
   content: SiteContent;
   token: string | null;
+  firebaseUser: User | null;
+  firebaseAuthReady: boolean;
   onTokenChange: (token: string | null) => void;
   onContentSaved: (updated: SiteContent) => void;
   onExitAdmin: () => void;
@@ -69,12 +80,15 @@ const ILLUSTRATION_OPTIONS: { value: IllustrationKey; label: string }[] = [
 export const AdminPanel: React.FC<AdminPanelProps> = ({
   content,
   token,
+  firebaseUser,
+  firebaseAuthReady,
   onTokenChange,
   onContentSaved,
   onExitAdmin,
 }) => {
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [backendAvailable, setBackendAvailable] = useState(true);
   const [loginUser, setLoginUser] = useState('');
   const [loginPass, setLoginPass] = useState('');
   const [confirmPass, setConfirmPass] = useState('');
@@ -91,13 +105,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [messages, setMessages] = useState<ContactMessage[]>([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
 
-  // Account password update state
   const [currentPwd, setCurrentPwd] = useState('');
   const [newAdminUser, setNewAdminUser] = useState('');
   const [newPwd, setNewPwd] = useState('');
   const [pwdFeedback, setPwdFeedback] = useState('');
   const [pwdError, setPwdError] = useState('');
   const [confirmReset, setConfirmReset] = useState(false);
+
+  const isBackendAuthed = Boolean(token && authStatus?.authenticated);
+  const isFirebaseAuthed = Boolean(firebaseUser);
+  const isSignedIn = isFirebaseAuthed || isBackendAuthed;
 
   useEffect(() => {
     setDraft(structuredClone(content));
@@ -112,14 +129,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         const res = await fetch('/api/admin/auth-status', {
           headers: token ? { Authorization: `Bearer ${token}` } : {},
         });
+        if (!res.ok) throw new Error('Backend unavailable');
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+          throw new Error('Static deployment');
+        }
         const data = (await res.json()) as AuthStatus;
         if (!active) return;
+        setBackendAvailable(true);
         setAuthStatus(data);
         if (token && !data.authenticated) {
           onTokenChange(null);
         }
       } catch {
         if (active) {
+          setBackendAvailable(false);
           setAuthStatus({ configured: true, envManaged: false, authenticated: false });
         }
       } finally {
@@ -133,30 +157,66 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   }, [token, onTokenChange]);
 
   useEffect(() => {
-    if (!token || !authStatus?.authenticated || activeTab !== 'inbox') return;
+    if (!isSignedIn || activeTab !== 'inbox') return;
     let active = true;
     setMessagesLoading(true);
-    fetch('/api/admin/messages', {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-      .then((res) => (res.ok ? res.json() : []))
-      .then((data: ContactMessage[]) => {
-        if (active && Array.isArray(data)) setMessages(data);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (active) setMessagesLoading(false);
-      });
+
+    async function loadMessages() {
+      let loaded: ContactMessage[] = [];
+      if (isFirebaseAuthed) {
+        try {
+          loaded = await fetchContactMessagesFromFirestore();
+        } catch {
+          // Fallback to backend inbox if Firestore rules deny or collection empty
+        }
+      }
+      if (loaded.length === 0 && isBackendAuthed && token) {
+        try {
+          const res = await fetch('/api/admin/messages', {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (Array.isArray(data)) loaded = data;
+          }
+        } catch {
+          // Ignore network errors
+        }
+      }
+      if (active) {
+        setMessages(loaded);
+        setMessagesLoading(false);
+      }
+    }
+
+    void loadMessages();
     return () => {
       active = false;
     };
-  }, [token, authStatus?.authenticated, activeTab]);
+  }, [isSignedIn, isFirebaseAuthed, isBackendAuthed, token, activeTab]);
 
   const updateDraft = (updater: (prev: SiteContent) => SiteContent) => {
     setDraft((prev) => updater(prev));
     setIsDirty(true);
     setSaveFeedback('');
     setSaveError('');
+  };
+
+  const handleGoogleSignIn = async () => {
+    setAuthError('');
+    setAuthSubmitting(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
+      setAuthError(
+        msg.includes('popup-closed-by-user')
+          ? 'Sign-in popup was closed before completing.'
+          : msg
+      );
+    } finally {
+      setAuthSubmitting(false);
+    }
   };
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
@@ -211,43 +271,77 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       setLoginPass('');
       setConfirmPass('');
     } catch {
-      setAuthError('Network error. Please try again.');
+      setAuthError('Backend login is unavailable on static hosting. Please sign in with Google above.');
     } finally {
       setAuthSubmitting(false);
     }
   };
 
   const handleSaveChanges = async () => {
-    if (!token) return;
+    if (!isSignedIn) return;
     setSaving(true);
     setSaveError('');
     setSaveFeedback('');
 
+    let savedToFirebase = false;
+    let savedToBackend = false;
+    let firebaseErrMsg = '';
+
     try {
-      const res = await fetch('/api/admin/content', {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify(draft),
-      });
-      const data = await res.json();
-      if (res.status === 401) {
-        onTokenChange(null);
-        setSaveError('Session expired. Please sign in again.');
-        return;
+      if (isFirebaseAuthed) {
+        try {
+          await saveSiteContentToFirestore(draft);
+          savedToFirebase = true;
+        } catch (err) {
+          firebaseErrMsg =
+            err instanceof Error ? err.message : 'Failed to save to Firestore.';
+        }
       }
-      if (!res.ok) {
-        setSaveError(data?.error || 'Failed to save changes.');
+
+      if (isBackendAuthed && token) {
+        try {
+          const res = await fetch('/api/admin/content', {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify(draft),
+          });
+          if (res.status === 401) {
+            onTokenChange(null);
+          } else if (res.ok) {
+            const updated = (await res.json()) as SiteContent;
+            onContentSaved(updated);
+            savedToBackend = true;
+          }
+        } catch {
+          // Ignore backend error if running static + Firebase
+        }
+      }
+
+      if (savedToFirebase && !savedToBackend) {
+        onContentSaved(draft);
+      }
+
+      if (!savedToFirebase && !savedToBackend) {
+        setSaveError(
+          firebaseErrMsg ||
+            'Could not save changes. Ensure Firestore rules allow your signed-in admin email.'
+        );
         return;
       }
 
-      onContentSaved(data as SiteContent);
       setIsDirty(false);
-      setSaveFeedback('Saved and published to live site.');
-    } catch {
-      setSaveError('Network error while saving.');
+      if (savedToFirebase && savedToBackend) {
+        setSaveFeedback(`Saved to Firebase (${firebaseProjectId}) and studio server.`);
+      } else if (savedToFirebase) {
+        setSaveFeedback(`Saved and published to Firebase (${firebaseProjectId}).`);
+      } else {
+        setSaveFeedback(
+          'Saved to studio server. Sign in with Google to also sync to Firebase.'
+        );
+      }
     } finally {
       setSaving(false);
     }
@@ -257,69 +351,95 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     file: File,
     onSuccess: (uploadedUrl: string) => void
   ) => {
-    if (!token) return;
+    setSaveError('');
     if (file.size > 2 * 1024 * 1024) {
       setSaveError('Image must be smaller than 2MB.');
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = async () => {
+    if (isFirebaseAuthed) {
       try {
-        const res = await fetch('/api/admin/upload', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            filename: file.name,
-            mimeType: file.type,
-            dataBase64: reader.result,
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          setSaveError(data?.error || 'Upload failed.');
-          return;
-        }
-        onSuccess(data.url);
+        const url = await uploadImageToFirebaseStorage(file);
+        onSuccess(url);
+        return;
       } catch {
-        setSaveError('Image upload failed.');
+        // Fallback to backend upload if Storage rules are not enabled yet
       }
-    };
-    reader.readAsDataURL(file);
+    }
+
+    if (isBackendAuthed && token) {
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          const res = await fetch('/api/admin/upload', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              filename: file.name,
+              mimeType: file.type,
+              dataBase64: reader.result,
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            setSaveError(data?.error || 'Upload failed.');
+            return;
+          }
+          onSuccess(data.url);
+        } catch {
+          setSaveError('Image upload failed.');
+        }
+      };
+      reader.readAsDataURL(file);
+      return;
+    }
+
+    setSaveError('Connect Google Firebase or studio backend to upload images.');
   };
 
   const handleDeleteMessage = async (id: string) => {
-    if (!token) return;
-    try {
-      const res = await fetch(`/api/admin/messages/${encodeURIComponent(id)}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        setMessages((prev) => prev.filter((m) => m.id !== id));
+    if (isFirebaseAuthed) {
+      try {
+        await deleteContactMessageFromFirestore(id);
+      } catch {
+        // Continue to try backend deletion
       }
-    } catch {
-      // Ignore network errors
     }
+    if (isBackendAuthed && token) {
+      try {
+        await fetch(`/api/admin/messages/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      } catch {
+        // Ignore network errors
+      }
+    }
+    setMessages((prev) => prev.filter((m) => m.id !== id));
   };
 
   const handleResetDefaults = async () => {
-    if (!token) return;
     setSaving(true);
+    setSaveError('');
     try {
-      const res = await fetch('/api/admin/reset-defaults', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await res.json();
-      if (res.ok) {
-        onContentSaved(data as SiteContent);
-        setConfirmReset(false);
-        setSaveFeedback('Site content restored to initial defaults.');
+      const resetCopy = structuredClone(DEFAULT_SITE_CONTENT);
+      if (isFirebaseAuthed) {
+        await saveSiteContentToFirestore(resetCopy);
       }
+      if (isBackendAuthed && token) {
+        await fetch('/api/admin/reset-defaults', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      }
+      onContentSaved(resetCopy);
+      setConfirmReset(false);
+      setSaveFeedback('Site content restored to initial defaults.');
+    } catch {
+      setSaveError('Could not reset defaults. Please verify your permissions.');
     } finally {
       setSaving(false);
     }
@@ -358,6 +478,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
+  const handleSignOutAll = async () => {
+    onTokenChange(null);
+    if (firebaseUser) {
+      await signOut(auth);
+    }
+  };
+
   const moveItem = <T,>(arr: T[], index: number, direction: -1 | 1): T[] => {
     const target = index + direction;
     if (target < 0 || target >= arr.length) return arr;
@@ -367,8 +494,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     return copy;
   };
 
-  // Loading state
-  if (authLoading) {
+  if (authLoading || !firebaseAuthReady) {
     return (
       <div className="min-h-screen bg-[#EFEFEF] flex items-center justify-center p-6">
         <div className="rounded-[28px] bg-white px-8 py-6 shadow-sm text-sm text-[#555555]">
@@ -378,9 +504,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     );
   }
 
-  // Auth gate (First-run Claim OR Sign In)
-  if (!token || !authStatus?.authenticated) {
-    const isClaimMode = authStatus && !authStatus.configured;
+  if (!isSignedIn) {
+    const isClaimMode = backendAvailable && authStatus && !authStatus.configured;
     return (
       <div className="min-h-screen bg-[#EFEFEF] flex flex-col items-center justify-center p-4 sm:p-8">
         <div className="w-full max-w-md rounded-[28px] bg-white p-8 sm:p-10 shadow-[0_4px_28px_rgba(0,0,0,0.04)] border border-black/5">
@@ -400,86 +525,103 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             {isClaimMode ? 'Set up admin access' : 'Admin sign in'}
           </h1>
           <p className="mt-2 text-sm text-[#555555] leading-relaxed">
-            {isClaimMode
-              ? 'Create your admin username and password to unlock full editing for logo, portfolio, posts, and testimonials.'
-              : 'Sign in with your studio admin credentials to edit site content.'}
+            Sign in with Google to save changes directly to Firebase ({firebaseProjectId}), or use your studio credentials.
           </p>
 
-          <form onSubmit={handleAuthSubmit} className="mt-6 space-y-4">
-            <div>
-              <label
-                htmlFor="admin-username"
-                className="block text-xs font-medium text-[#555555] mb-1.5"
-              >
-                Admin Username
-              </label>
-              <input
-                id="admin-username"
-                type="text"
-                autoComplete="username"
-                value={loginUser}
-                onChange={(e) => setLoginUser(e.target.value)}
-                placeholder="Enter username"
-                className="w-full rounded-xl border border-black/15 px-3.5 py-2.5 text-sm text-[#141414] focus:outline-none focus:border-[#141414]"
-              />
-            </div>
+          <button
+            type="button"
+            disabled={authSubmitting}
+            onClick={handleGoogleSignIn}
+            className="mt-6 w-full rounded-full border border-[#141414] bg-[#141414] py-2.5 px-6 text-sm font-medium text-white hover:bg-[#2B2B2B] disabled:opacity-50 transition-colors cursor-pointer"
+          >
+            {authSubmitting ? 'Connecting...' : 'Sign in with Google (Firebase)'}
+          </button>
 
-            <div>
-              <label
-                htmlFor="admin-password"
-                className="block text-xs font-medium text-[#555555] mb-1.5"
-              >
-                Password
-              </label>
-              <input
-                id="admin-password"
-                type="password"
-                autoComplete={isClaimMode ? 'new-password' : 'current-password'}
-                value={loginPass}
-                onChange={(e) => setLoginPass(e.target.value)}
-                placeholder="Enter password"
-                className="w-full rounded-xl border border-black/15 px-3.5 py-2.5 text-sm text-[#141414] focus:outline-none focus:border-[#141414]"
-              />
-            </div>
-
-            {isClaimMode && (
-              <div>
-                <label
-                  htmlFor="admin-confirm-password"
-                  className="block text-xs font-medium text-[#555555] mb-1.5"
-                >
-                  Confirm Password
-                </label>
-                <input
-                  id="admin-confirm-password"
-                  type="password"
-                  autoComplete="new-password"
-                  value={confirmPass}
-                  onChange={(e) => setConfirmPass(e.target.value)}
-                  placeholder="Re-enter password"
-                  className="w-full rounded-xl border border-black/15 px-3.5 py-2.5 text-sm text-[#141414] focus:outline-none focus:border-[#141414]"
-                />
+          {backendAvailable && (
+            <>
+              <div className="my-6 flex items-center gap-3 text-xs text-[#8A8A8A]">
+                <span className="h-px flex-1 bg-black/10" />
+                <span>or studio login</span>
+                <span className="h-px flex-1 bg-black/10" />
               </div>
-            )}
 
-            {authError && (
-              <p role="alert" className="text-xs font-medium text-[#B91C1C]">
-                {authError}
-              </p>
-            )}
+              <form onSubmit={handleAuthSubmit} className="space-y-4">
+                <div>
+                  <label
+                    htmlFor="admin-username"
+                    className="block text-xs font-medium text-[#555555] mb-1.5"
+                  >
+                    Admin Username
+                  </label>
+                  <input
+                    id="admin-username"
+                    type="text"
+                    autoComplete="username"
+                    value={loginUser}
+                    onChange={(e) => setLoginUser(e.target.value)}
+                    placeholder="Enter username"
+                    className="w-full rounded-xl border border-black/15 px-3.5 py-2.5 text-sm text-[#141414] focus:outline-none focus:border-[#141414]"
+                  />
+                </div>
 
-            <button
-              type="submit"
-              disabled={authSubmitting}
-              className="w-full rounded-full border border-[#141414] bg-[#141414] py-2.5 px-6 text-sm font-medium text-white hover:bg-[#2B2B2B] disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              {authSubmitting
-                ? 'Verifying...'
-                : isClaimMode
-                  ? 'Claim Admin Access'
-                  : 'Sign In'}
-            </button>
-          </form>
+                <div>
+                  <label
+                    htmlFor="admin-password"
+                    className="block text-xs font-medium text-[#555555] mb-1.5"
+                  >
+                    Password
+                  </label>
+                  <input
+                    id="admin-password"
+                    type="password"
+                    autoComplete={isClaimMode ? 'new-password' : 'current-password'}
+                    value={loginPass}
+                    onChange={(e) => setLoginPass(e.target.value)}
+                    placeholder="Enter password"
+                    className="w-full rounded-xl border border-black/15 px-3.5 py-2.5 text-sm text-[#141414] focus:outline-none focus:border-[#141414]"
+                  />
+                </div>
+
+                {isClaimMode && (
+                  <div>
+                    <label
+                      htmlFor="admin-confirm-password"
+                      className="block text-xs font-medium text-[#555555] mb-1.5"
+                    >
+                      Confirm Password
+                    </label>
+                    <input
+                      id="admin-confirm-password"
+                      type="password"
+                      autoComplete="new-password"
+                      value={confirmPass}
+                      onChange={(e) => setConfirmPass(e.target.value)}
+                      placeholder="Re-enter password"
+                      className="w-full rounded-xl border border-black/15 px-3.5 py-2.5 text-sm text-[#141414] focus:outline-none focus:border-[#141414]"
+                    />
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={authSubmitting}
+                  className="w-full rounded-full border border-[#141414] bg-white py-2.5 px-6 text-sm font-medium text-[#141414] hover:bg-[#141414] hover:text-white disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  {authSubmitting
+                    ? 'Verifying...'
+                    : isClaimMode
+                      ? 'Claim Studio Access'
+                      : 'Sign In'}
+                </button>
+              </form>
+            </>
+          )}
+
+          {authError && (
+            <p role="alert" className="mt-4 text-xs font-medium text-[#B91C1C]">
+              {authError}
+            </p>
+          )}
         </div>
       </div>
     );
@@ -496,21 +638,32 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     { id: 'account', label: 'Security & Reset', icon: <KeyRound className="w-4 h-4" /> },
   ];
 
+  const signedInIdentity = firebaseUser?.email || authStatus?.username || 'Admin';
+
   return (
     <div className="min-h-screen bg-[#EFEFEF] py-5 sm:py-8 px-4 sm:px-8 text-[#141414]">
       <div className="max-w-[1280px] mx-auto space-y-6">
-        {/* Admin Top Bar */}
         <header className="rounded-[24px] bg-white px-6 sm:px-8 py-4 shadow-[0_4px_24px_rgba(0,0,0,0.03)] flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center gap-3">
             <span className="font-display text-lg font-extrabold tracking-tight text-[#111111]">
               Studio Admin
             </span>
             <span className="text-xs text-[#757575] hidden sm:inline">
-              Signed in as {authStatus.username}
+              {signedInIdentity} · Firebase: {firebaseProjectId}
             </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
+            {!isFirebaseAuthed && (
+              <button
+                type="button"
+                onClick={handleGoogleSignIn}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#141414] px-4 py-2 text-xs font-medium text-[#141414] hover:bg-[#141414] hover:text-white transition-colors cursor-pointer"
+              >
+                Connect Google for Firebase
+              </button>
+            )}
+
             <button
               type="button"
               onClick={onExitAdmin}
@@ -536,7 +689,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
             <button
               type="button"
-              onClick={() => onTokenChange(null)}
+              onClick={handleSignOutAll}
               aria-label="Sign out"
               className="inline-flex items-center gap-1.5 rounded-full border border-[#E2E2E2] px-3.5 py-2 text-xs font-medium text-[#555555] hover:text-[#111111] hover:border-[#111111] transition-colors cursor-pointer"
             >
@@ -561,7 +714,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Sidebar Navigation */}
           <aside className="lg:col-span-3 rounded-[24px] bg-white p-3 shadow-[0_4px_24px_rgba(0,0,0,0.03)]">
             <nav aria-label="Admin sections" className="flex lg:flex-col gap-1 overflow-x-auto">
               {TABS.map((tab) => {
@@ -585,9 +737,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </nav>
           </aside>
 
-          {/* Active Editor Canvas */}
           <section className="lg:col-span-9 rounded-[24px] bg-white p-6 sm:p-8 shadow-[0_4px_24px_rgba(0,0,0,0.03)]">
-            {/* 1. BRAND & LOGO */}
             {activeTab === 'brand' && (
               <div className="space-y-6">
                 <div>
@@ -599,7 +749,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </p>
                 </div>
 
-                {/* Live Logo Preview */}
                 <div className="rounded-2xl bg-[#F7F7F7] border border-black/8 p-5">
                   <p className="text-xs font-medium text-[#757575] mb-3">
                     Header Logo Preview
@@ -691,7 +840,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   />
                 </div>
 
-                {/* Custom Logo Image Uploader */}
                 <div className="rounded-2xl border border-black/10 p-5 space-y-3">
                   <p className="text-xs font-semibold text-[#111111]">
                     Custom Logo Image (PNG, JPG, or WebP)
@@ -707,7 +855,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         onChange={(e) => {
                           const file = e.target.files?.[0];
                           if (!file) return;
-                          handleUploadImage(file, (url) => {
+                          void handleUploadImage(file, (url) => {
                             updateDraft((p) => ({
                               ...p,
                               brand: {
@@ -749,7 +897,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             )}
 
-            {/* 2. HERO & CONTACT */}
             {activeTab === 'hero' && (
               <div className="space-y-8">
                 <div>
@@ -931,7 +1078,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             )}
 
-            {/* 3. PORTFOLIO */}
             {activeTab === 'portfolio' && (
               <div className="space-y-6">
                 <div className="flex flex-wrap items-center justify-between gap-4">
@@ -1179,7 +1325,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             onChange={(e) => {
                               const file = e.target.files?.[0];
                               if (!file) return;
-                              handleUploadImage(file, (url) => {
+                              void handleUploadImage(file, (url) => {
                                 const next = [...draft.projects];
                                 next[idx] = { ...proj, imageUrl: url };
                                 updateDraft((p) => ({ ...p, projects: next }));
@@ -1220,7 +1366,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             )}
 
-            {/* 4. BLOG POSTS */}
             {activeTab === 'blog' && (
               <div className="space-y-6">
                 <div className="flex flex-wrap items-center justify-between gap-4">
@@ -1406,7 +1551,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             )}
 
-            {/* 5. TESTIMONIALS */}
             {activeTab === 'testimonials' && (
               <div className="space-y-6">
                 <div className="flex flex-wrap items-center justify-between gap-4">
@@ -1564,7 +1708,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             )}
 
-            {/* 6. ABOUT & SKILLS */}
             {activeTab === 'about' && (
               <div className="space-y-8">
                 <div>
@@ -1594,7 +1737,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   />
                 </div>
 
-                {/* Capabilities */}
                 <div className="pt-4 border-t border-black/8 space-y-3">
                   <div className="flex items-center justify-between">
                     <h3 className="font-display text-base font-bold text-[#111111]">
@@ -1689,7 +1831,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   ))}
                 </div>
 
-                {/* Experience */}
                 <div className="pt-4 border-t border-black/8 space-y-3">
                   <div className="flex items-center justify-between">
                     <h3 className="font-display text-base font-bold text-[#111111]">
@@ -1802,7 +1943,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             )}
 
-            {/* 7. INBOX MESSAGES */}
             {activeTab === 'inbox' && (
               <div className="space-y-6">
                 <div>
@@ -1855,26 +1995,33 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             )}
 
-            {/* 8. SECURITY & RESET */}
             {activeTab === 'account' && (
               <div className="space-y-8">
                 <div>
                   <h2 className="font-display text-2xl font-bold text-[#111111]">
-                    Security &amp; Reset
+                    Firebase &amp; Security
                   </h2>
                   <p className="mt-1 text-sm text-[#555555]">
-                    Update your admin credentials or restore default site copy.
+                    Connected Firebase project: {firebaseProjectId}
                   </p>
                 </div>
 
-                {authStatus.envManaged ? (
-                  <div className="rounded-2xl border border-black/10 bg-[#FAFAFA] p-5 text-sm text-[#4A4A4A]">
-                    Admin credentials are currently managed by environment secrets (`ADMIN_USERNAME` and `ADMIN_PASSWORD`). Update them in your environment Settings panel to change login credentials.
-                  </div>
-                ) : (
+                <div className="rounded-2xl border border-black/10 bg-[#FAFAFA] p-5 space-y-2 text-sm text-[#4A4A4A]">
+                  <p className="font-semibold text-[#111111]">
+                    Firebase Console Checklist for {firebaseProjectId}
+                  </p>
+                  <p>
+                    1. Enable Firestore Database and Google Sign-In in Authentication inside the Firebase Console.
+                  </p>
+                  <p>
+                    2. Copy the rules from <code className="text-xs bg-white px-1.5 py-0.5 rounded border border-black/10">firestore.rules</code> into Firestore Rules so only your verified admin account can write content and read inbox messages.
+                  </p>
+                </div>
+
+                {isBackendAuthed && !authStatus?.envManaged && (
                   <form onSubmit={handleChangeCredentials} className="max-w-md space-y-4">
                     <h3 className="font-display text-base font-bold text-[#111111]">
-                      Change Username or Password
+                      Change Studio Server Credentials
                     </h3>
                     <Field
                       label="Current Password"
@@ -1913,7 +2060,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     Restore Default Content
                   </h3>
                   <p className="text-sm text-[#555555] max-w-xl">
-                    Reset all brand details, hero copy, portfolio items, blog posts, and testimonials back to the original template defaults. Your admin login and inbox messages are preserved.
+                    Reset all brand details, hero copy, portfolio items, blog posts, and testimonials back to the original template defaults.
                   </p>
                   {confirmReset ? (
                     <div className="flex flex-wrap items-center gap-3 pt-1">
