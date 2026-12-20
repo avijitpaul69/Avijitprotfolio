@@ -1,0 +1,6 @@
+{
+  "name": "Mila Vance Studio",
+  "description": "Minimalist monochrome portfolio, editorial journal, and contact studio for product designer and ink illustrator Mila Vance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
