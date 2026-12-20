@@ -6,10 +6,12 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   serverTimestamp,
   setDoc,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import {
@@ -40,6 +42,29 @@ export async function fetchSiteContentFromFirestore(): Promise<SiteContent | nul
     }
     handleFirestoreError(error, OperationType.GET, path);
   }
+}
+
+export function subscribeToSiteContent(
+  onUpdate: (content: SiteContent) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, SITE_CONTENT_COLLECTION, SITE_CONTENT_DOC_ID),
+    (snap) => {
+      if (!snap.exists()) return;
+      const data = snap.data() as Partial<SiteContent>;
+      if (data && data.brand && data.hero) {
+        onUpdate(data as SiteContent);
+      }
+    },
+    (error) => {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('offline')) {
+        console.warn('Firestore live listener waiting for rules/network:', msg);
+        return;
+      }
+      handleFirestoreError(error, OperationType.GET, `${SITE_CONTENT_COLLECTION}/${SITE_CONTENT_DOC_ID}`);
+    }
+  );
 }
 
 export async function saveSiteContentToFirestore(content: SiteContent): Promise<void> {

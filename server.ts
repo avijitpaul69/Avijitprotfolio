@@ -394,10 +394,39 @@ async function startServer(): Promise<void> {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '4mb' }));
 
+  const sseClients = new Set<Response>();
+
+  const broadcastSiteContent = (content: SiteContent) => {
+    const payload = `data: ${JSON.stringify(content)}\n\n`;
+    for (const client of sseClients) {
+      try {
+        client.write(payload);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  };
+
   // Public site content
   app.get('/api/content', (_req, res) => {
     const store = readStore();
     res.json(store.siteContent);
+  });
+
+  // Live content stream (SSE)
+  app.get('/api/content/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+    sseClients.add(res);
+
+    const store = readStore();
+    res.write(`data: ${JSON.stringify(store.siteContent)}\n\n`);
+
+    req.on('close', () => {
+      sseClients.delete(res);
+    });
   });
 
   // Public contact message submission
@@ -559,6 +588,7 @@ async function startServer(): Promise<void> {
     const sanitized = sanitizeSiteContent(req.body, store.siteContent);
     store.siteContent = sanitized;
     writeStore(store);
+    broadcastSiteContent(sanitized);
     res.json(sanitized);
   });
 
@@ -567,6 +597,7 @@ async function startServer(): Promise<void> {
     const store = readStore();
     store.siteContent = structuredClone(DEFAULT_SITE_CONTENT);
     writeStore(store);
+    broadcastSiteContent(store.siteContent);
     res.json(store.siteContent);
   });
 

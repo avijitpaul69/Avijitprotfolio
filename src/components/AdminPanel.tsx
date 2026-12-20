@@ -1,10 +1,12 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
   Check,
+  Eye,
+  EyeOff,
   FileText,
   FolderKanban,
   Inbox,
@@ -20,7 +22,9 @@ import {
   Upload,
   UserCheck,
 } from 'lucide-react';
+import { LIVE_BROADCAST_CHANNEL } from '../App';
 import { auth, firebaseProjectId, googleProvider } from '../firebase';
+import { PublicSiteView } from './PublicSiteView';
 import {
   deleteContactMessageFromFirestore,
   fetchContactMessagesFromFirestore,
@@ -98,9 +102,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [activeTab, setActiveTab] = useState<AdminTab>('brand');
   const [draft, setDraft] = useState<SiteContent>(() => structuredClone(content));
   const [isDirty, setIsDirty] = useState(false);
+  const [autoSaveLive, setAutoSaveLive] = useState(true);
+  const [showLivePreview, setShowLivePreview] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState('');
   const [saveError, setSaveError] = useState('');
+  const isDirtyRef = useRef(false);
+  isDirtyRef.current = isDirty;
 
   const [messages, setMessages] = useState<ContactMessage[]>([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
@@ -117,8 +125,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const isSignedIn = isFirebaseAuthed || isBackendAuthed;
 
   useEffect(() => {
-    setDraft(structuredClone(content));
-    setIsDirty(false);
+    if (!isDirtyRef.current) {
+      setDraft(structuredClone(content));
+    }
   }, [content]);
 
   useEffect(() => {
@@ -277,75 +286,107 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
-  const handleSaveChanges = async () => {
-    if (!isSignedIn) return;
-    setSaving(true);
-    setSaveError('');
-    setSaveFeedback('');
-
-    let savedToFirebase = false;
-    let savedToBackend = false;
-    let firebaseErrMsg = '';
-
-    try {
-      if (isFirebaseAuthed) {
-        try {
-          await saveSiteContentToFirestore(draft);
-          savedToFirebase = true;
-        } catch (err) {
-          firebaseErrMsg =
-            err instanceof Error ? err.message : 'Failed to save to Firestore.';
-        }
+  const broadcastLiveUpdate = useCallback((updated: SiteContent) => {
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        const channel = new BroadcastChannel(LIVE_BROADCAST_CHANNEL);
+        channel.postMessage({ type: 'content-updated', content: updated });
+        channel.close();
+      } catch {
+        // Ignore BroadcastChannel errors
       }
-
-      if (isBackendAuthed && token) {
-        try {
-          const res = await fetch('/api/admin/content', {
-            method: 'PUT',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify(draft),
-          });
-          if (res.status === 401) {
-            onTokenChange(null);
-          } else if (res.ok) {
-            const updated = (await res.json()) as SiteContent;
-            onContentSaved(updated);
-            savedToBackend = true;
-          }
-        } catch {
-          // Ignore backend error if running static + Firebase
-        }
-      }
-
-      if (savedToFirebase && !savedToBackend) {
-        onContentSaved(draft);
-      }
-
-      if (!savedToFirebase && !savedToBackend) {
-        setSaveError(
-          firebaseErrMsg ||
-            'Could not save changes. Ensure Firestore rules allow your signed-in admin email.'
-        );
-        return;
-      }
-
-      setIsDirty(false);
-      if (savedToFirebase && savedToBackend) {
-        setSaveFeedback(`Saved to Firebase (${firebaseProjectId}) and studio server.`);
-      } else if (savedToFirebase) {
-        setSaveFeedback(`Saved and published to Firebase (${firebaseProjectId}).`);
-      } else {
-        setSaveFeedback(
-          'Saved to studio server. Sign in with Google to also sync to Firebase.'
-        );
-      }
-    } finally {
-      setSaving(false);
     }
+  }, []);
+
+  const persistDraft = useCallback(
+    async (payloadToSave: SiteContent) => {
+      if (!isSignedIn) return;
+      setSaving(true);
+      setSaveError('');
+
+      let savedToFirebase = false;
+      let savedToBackend = false;
+      let firebaseErrMsg = '';
+      let finalSaved: SiteContent = payloadToSave;
+
+      try {
+        if (isFirebaseAuthed) {
+          try {
+            await saveSiteContentToFirestore(payloadToSave);
+            savedToFirebase = true;
+          } catch (err) {
+            firebaseErrMsg =
+              err instanceof Error ? err.message : 'Failed to save to Firestore.';
+          }
+        }
+
+        if (isBackendAuthed && token) {
+          try {
+            const res = await fetch('/api/admin/content', {
+              method: 'PUT',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify(payloadToSave),
+            });
+            if (res.status === 401) {
+              onTokenChange(null);
+            } else if (res.ok) {
+              const updated = (await res.json()) as SiteContent;
+              finalSaved = updated;
+              savedToBackend = true;
+            }
+          } catch {
+            // Ignore backend error if running static + Firebase
+          }
+        }
+
+        if (!savedToFirebase && !savedToBackend) {
+          setSaveError(
+            firebaseErrMsg ||
+              'Could not save changes. Ensure Firestore rules allow your signed-in admin email.'
+          );
+          return;
+        }
+
+        onContentSaved(finalSaved);
+        broadcastLiveUpdate(finalSaved);
+        setIsDirty(false);
+        if (savedToFirebase && savedToBackend) {
+          setSaveFeedback(`Live synced to Firebase (${firebaseProjectId}) & studio server.`);
+        } else if (savedToFirebase) {
+          setSaveFeedback(`Live published to Firebase (${firebaseProjectId}).`);
+        } else {
+          setSaveFeedback('Live published to studio server.');
+        }
+      } finally {
+        setSaving(false);
+      }
+    },
+    [
+      isSignedIn,
+      isFirebaseAuthed,
+      isBackendAuthed,
+      token,
+      onTokenChange,
+      onContentSaved,
+      broadcastLiveUpdate,
+    ]
+  );
+
+  const handleSaveChanges = async () => {
+    await persistDraft(draft);
   };
+
+  // Debounced auto-save so edits publish live automatically (1.2s after pausing edits)
+  useEffect(() => {
+    if (!autoSaveLive || !isSignedIn || !isDirty || saving) return;
+    const timer = window.setTimeout(() => {
+      void persistDraft(draft);
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [autoSaveLive, isSignedIn, isDirty, saving, draft, persistDraft]);
 
   const handleUploadImage = async (
     file: File,
@@ -435,7 +476,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           headers: { Authorization: `Bearer ${token}` },
         });
       }
+      setDraft(structuredClone(resetCopy));
+      setIsDirty(false);
       onContentSaved(resetCopy);
+      broadcastLiveUpdate(resetCopy);
       setConfirmReset(false);
       setSaveFeedback('Site content restored to initial defaults.');
     } catch {
@@ -653,7 +697,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             {!isFirebaseAuthed && (
               <button
                 type="button"
@@ -663,6 +707,31 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 Connect Google for Firebase
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => setAutoSaveLive((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-medium transition-colors cursor-pointer ${
+                autoSaveLive
+                  ? 'border-[#141414] bg-[#F5F5F5] text-[#141414]'
+                  : 'border-[#D4D4D4] text-[#666666] hover:border-[#141414]'
+              }`}
+            >
+              Auto-Save Live: {autoSaveLive ? 'On' : 'Off'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowLivePreview((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-4 py-2 text-xs font-medium transition-colors cursor-pointer ${
+                showLivePreview
+                  ? 'border-[#141414] bg-[#141414] text-white'
+                  : 'border-[#D4D4D4] text-[#141414] hover:border-[#141414]'
+              }`}
+            >
+              {showLivePreview ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              {showLivePreview ? 'Hide Preview' : 'Live Preview'}
+            </button>
 
             <button
               type="button"
@@ -684,7 +753,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               }`}
             >
               <Save className="w-3.5 h-3.5" />
-              {saving ? 'Saving...' : isDirty ? 'Save Changes' : 'All Saved'}
+              {saving ? 'Syncing...' : isDirty ? 'Save Now' : 'Live Synced'}
             </button>
 
             <button
@@ -2095,6 +2164,31 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             )}
           </section>
         </div>
+
+        {showLivePreview && (
+          <div className="rounded-[28px] bg-white p-4 sm:p-6 shadow-[0_4px_24px_rgba(0,0,0,0.03)] border border-black/8 space-y-4">
+            <div className="flex items-center justify-between gap-4 px-2">
+              <div>
+                <h2 className="font-display text-lg font-bold text-[#111111]">
+                  Live Site Preview
+                </h2>
+                <p className="text-xs text-[#666666]">
+                  Updates instantaneously as you edit any field above.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowLivePreview(false)}
+                className="rounded-full border border-[#D4D4D4] px-4 py-1.5 text-xs font-medium text-[#141414] hover:border-[#141414] cursor-pointer"
+              >
+                Close Preview
+              </button>
+            </div>
+            <div className="max-h-[75vh] overflow-y-auto rounded-2xl border border-black/8">
+              <PublicSiteView content={draft} isPreview />
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
